@@ -4,8 +4,11 @@ import sqlite3
 from collections import Counter
 from datetime import datetime, timedelta
 
+from bs4 import BeautifulSoup
+import feedparser
 from google import genai
 import gspread
+import requests
 import streamlit as st
 
 # ==========================================
@@ -154,6 +157,44 @@ button[data-baseweb="tab"] {
 )
 
 # ==========================================
+# BBC ニュース自動取得
+# ==========================================
+BBC_FEEDS = {
+    "Business（経済・企業）": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "Technology（テクノロジー）": "https://feeds.bbci.co.uk/news/technology/rss.xml",
+    "World（国際）": "https://feeds.bbci.co.uk/news/world/rss.xml",
+}
+
+
+@st.cache_data(ttl=1800)  # 30分ごとに最新化
+def fetch_bbc_list(feed_url: str, limit: int = 5):
+    feed = feedparser.parse(feed_url)
+    items = []
+    for entry in feed.entries[:limit]:
+        items.append({
+            "title": entry.get("title", ""),
+            "summary": entry.get("summary", ""),
+            "link": entry.get("link", ""),
+        })
+    return items
+
+
+def fetch_bbc_excerpt(url: str, max_paragraphs: int = 4) -> str:
+    """記事URLから本文の冒頭数段落を抜き出す"""
+    try:
+        res = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+        paragraphs = [p.get_text(" ", strip=True) for p in soup.select("article p")]
+        clean = [p for p in paragraphs if len(p) > 40]
+        if clean:
+            return "\n\n".join(clean[:max_paragraphs])
+    except Exception:
+        pass
+    return ""
+
+
+# ==========================================
 # Google スプレッドシート連携（復習リスト用）
 # ==========================================
 @st.cache_resource
@@ -168,22 +209,22 @@ def load_words_from_sheet():
     try:
         ws = get_toeic_ws()
         rows = ws.get_all_records()
-        # シート上の行番号（1行目が見出しなので +2）を付けて返す
         items = []
         for idx, r in enumerate(rows, start=2):
-            word = str(r.get("word", "")).strip()
+            norm = {str(k).strip().lower(): v for k, v in r.items()}
+            word = str(norm.get("word", "")).strip()
             if not word:
                 continue
             items.append({
                 "row_idx": idx,
                 "word": word,
-                "meaning": str(r.get("meaning", "")),
-                "example_en": str(r.get("example_en", "")),
-                "tags": str(r.get("tags", "TOEIC")),
-                "repetitions": int(r.get("repetitions") or 0),
-                "ease_factor": float(r.get("ease_factor") or 2.5),
-                "interval": int(r.get("interval") or 0),
-                "next_review": str(r.get("next_review", "2000-01-01")),
+                "meaning": str(norm.get("meaning", "")),
+                "example_en": str(norm.get("example_en", "")),
+                "tags": str(norm.get("tags", "TOEIC")),
+                "repetitions": int(norm.get("repetitions") or 0),
+                "ease_factor": float(norm.get("ease_factor") or 2.5),
+                "interval": int(norm.get("interval") or 0),
+                "next_review": str(norm.get("next_review", "2000-01-01")),
             })
         return items
     except Exception as e:
@@ -405,8 +446,34 @@ tab1, tab2, tab3 = st.tabs(
     ["📰 記事＆問題生成", f"🎯 穴埋め復習 ({due_count})", "🔍 辞書検索"]
 )
 
-# --- タブ1：記事から単語抽出 ＆ Part 7問題生成 ---
+# --- タブ1：BBC記事自動読み込み ＆ 単語抽出 ＆ Part 7問題生成 ---
 with tab1:
+    with st.expander("📡 BBCの最新記事を自動で読み込む", expanded=True):
+        col_cat, col_btn = st.columns([2, 1])
+        with col_cat:
+            cat_name = st.selectbox(
+                "ジャンルを選択",
+                list(BBC_FEEDS.keys()),
+                label_visibility="collapsed",
+            )
+        with col_btn:
+            if st.button("🔄 一覧を取得", use_container_width=True):
+                fetch_bbc_list.clear()
+
+        articles = fetch_bbc_list(BBC_FEEDS[cat_name], limit=5)
+        if articles:
+            titles = [a["title"] for a in articles]
+            picked_title = st.selectbox("記事を選ぶ", titles)
+            picked = next(a for a in articles if a["title"] == picked_title)
+            if st.button("📥 この記事の冒頭を読み込む", use_container_width=True):
+                with st.spinner("BBCから本文を読み込み中..."):
+                    excerpt = fetch_bbc_excerpt(picked["link"], max_paragraphs=4)
+                    st.session_state["article_text"] = excerpt or picked["summary"]
+                    st.session_state["article_link"] = picked["link"]
+                    st.rerun()
+        else:
+            st.warning("記事一覧を取得できませんでした。時間をおいて再度お試しください。")
+
     default_article = (
         "Global renewable energy capacity expanded at a record pace last year,"
         " according to a new report published by the International Energy Agency."
@@ -416,9 +483,16 @@ with tab1:
         " significant obstacles for major infrastructure projects across Europe"
         " and North America."
     )
+    if "article_text" not in st.session_state:
+        st.session_state["article_text"] = default_article
+
     article_in = st.text_area(
-        "BBCなどの英語記事を貼り付け", value=default_article, height=160
+        "BBCなどの英語記事（自動読み込み後に手動で編集もOK）",
+        key="article_text",
+        height=180,
     )
+    if st.session_state.get("article_link"):
+        st.caption(f"出典: [BBC News で全文を読む]({st.session_state['article_link']})")
 
     col_a, col_b = st.columns(2)
     with col_a:
